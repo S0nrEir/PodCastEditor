@@ -16,6 +16,13 @@ use std::{
 };
 use timeline::{Gesture, Timeline};
 
+fn audio_file_dialog(title: &str) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("音频", &["wav", "mp3", "flac", "m4a", "aac", "ogg", "aiff"])
+        .add_filter("所有文件", &["*"])
+}
+
 pub fn run_studio(path: Option<PathBuf>) -> std::process::ExitCode {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -225,7 +232,7 @@ impl Studio {
     }
 
     fn switch_mode(&mut self, mode: Mode) {
-        if mode == self.mode || self.recording.exporting() {
+        if mode == self.mode || self.recording.working() {
             return;
         }
         if mode == Mode::Recording {
@@ -306,12 +313,7 @@ impl Studio {
         self.error = false;
         match action {
             Action::Pick => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("导入播客音频")
-                    .add_filter("音频", &["wav", "mp3", "flac", "m4a", "aac", "ogg", "aiff"])
-                    .add_filter("所有文件", &["*"])
-                    .pick_file()
-                {
+                if let Some(path) = audio_file_dialog("导入播客音频").pick_file() {
                     self.import(ctx, path);
                 }
                 return Ok(());
@@ -792,7 +794,7 @@ impl eframe::App for Studio {
         self.poll();
         self.recording.poll();
         let busy = self.worker.is_some();
-        let wait_to_close = busy || self.recording.exporting();
+        let wait_to_close = busy || self.recording.working();
         if let Some(player) = &self.player
             && let Some(doc) = &mut self.doc
         {
@@ -817,7 +819,7 @@ impl eframe::App for Studio {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let mut action = None;
-        if !self.recording.exporting()
+        if !self.recording.working()
             && let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
         {
@@ -837,7 +839,7 @@ impl eframe::App for Studio {
                     logo(ui);
                     ui.label(RichText::new("声剪").size(23.0).strong());
                     ui.separator();
-                    ui.add_enabled_ui(!self.recording.exporting(), |ui| {
+                    ui.add_enabled_ui(!self.recording.working(), |ui| {
                         ui.selectable_value(&mut requested, Mode::Audio, "音频剪辑");
                         ui.selectable_value(&mut requested, Mode::Script, "讲稿编辑");
                         ui.selectable_value(&mut requested, Mode::Recording, "录音模式");

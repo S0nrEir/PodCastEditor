@@ -1,4 +1,5 @@
-use crate::audio::export_pcm;
+use super::intro;
+use crate::audio::{Track, export_wav, write_pcm};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use cpal::{
     FromSample, Sample, SampleFormat, SizedSample,
@@ -47,15 +48,29 @@ impl Draft {
         Ok((file, frames))
     }
 
-    pub fn export(&self, path: &Path, overwrite: bool) -> Result<()> {
-        ensure!(self.frames() > 0, "尚未录到声音");
-        export_pcm(
-            self.pcm.reopen()?,
+    pub fn total_frames(&self, intro: Option<&Track>) -> u64 {
+        self.frames()
+            .saturating_add(intro.map_or(0, |t| intro::frames_at_rate(t, self.rate)))
+    }
+
+    pub fn export(&self, path: &Path, overwrite: bool, intro: Option<&Track>) -> Result<()> {
+        let frames = self.frames();
+        ensure!(frames > 0, "尚未录到声音");
+        if let Some(track) = intro {
+            track.check_output_path(path)?;
+        }
+        export_wav(
             self.rate,
             self.channels,
-            self.frames(),
+            self.total_frames(intro),
             path,
             overwrite,
+            |wav| {
+                if let Some(track) = intro {
+                    intro::write(track, wav).context("写入开场音频失败")?;
+                }
+                write_pcm(wav, self.pcm.reopen()?, frames)
+            },
         )
     }
 }
@@ -229,12 +244,23 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::studio::recording::Recording;
+    use crate::studio::recording::{
+        Recording,
+        tests::{wait_for_work, write_fixture},
+    };
     use eframe::egui::Context;
-    use std::time::{Duration, Instant};
 
     #[test]
     fn two_takes_retry_export_and_verify_every_sample() {
+        check_two_takes(false);
+    }
+
+    #[test]
+    fn selected_intro_precedes_both_takes_once_even_after_retry() {
+        check_two_takes(true);
+    }
+
+    fn check_two_takes(with_intro: bool) {
         let draft = Arc::new(Draft::new(48000, 2).unwrap());
         for take in [[-1.0f32, 0.5, 0.0, -0.5], [0.25, 0.75, -0.75, 0.0]] {
             let (blocks, rx) = mpsc::sync_channel(2);
@@ -255,21 +281,32 @@ mod tests {
             draft: Some(draft),
             ..Default::default()
         };
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = [900, -900, 1100, -1100];
+        if with_intro {
+            let source = dir.path().join("开场.wav");
+            write_fixture(&source, 48000, 2, prefix);
+            page.load_intro(&ctx, source.clone());
+            wait_for_work(&mut page);
+            assert!(page.intro.is_some(), "{}", page.status);
+            page.load_intro(&ctx, dir.path().join("缺失.wav"));
+            wait_for_work(&mut page);
+            assert!(page.error && page.intro.is_some());
+            page.finish(&ctx, |_| Some((source.clone(), true)));
+            wait_for_work(&mut page);
+            assert!(page.error && page.has_audio());
+            std::fs::remove_file(source).unwrap(); // The selected intro was cached at import.
+        }
         assert_eq!(page.draft.as_ref().unwrap().frames(), 4);
         page.finish(&ctx, |_| None);
-        assert!(!page.exporting() && page.has_audio());
-        let dir = tempfile::tempdir().unwrap();
+        assert!(!page.working() && page.has_audio());
         let path = dir.path().join("验收.wav");
         std::fs::write(&path, b"already exists").unwrap();
         for overwrite in [false, true] {
             page.finish(&ctx, |_| Some((path.clone(), overwrite)));
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while page.exporting() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-                page.poll();
-            }
-            assert!(!page.exporting());
+            wait_for_work(&mut page);
             assert_eq!(page.has_audio(), !overwrite);
+            assert_eq!(page.intro.is_some(), with_intro && !overwrite);
             if !overwrite {
                 assert_eq!(std::fs::read(&path).unwrap(), b"already exists");
             }
@@ -282,13 +319,19 @@ mod tests {
                 wav.spec().bits_per_sample,
                 wav.duration()
             ),
-            (48000, 2, 16, 4)
+            (48000, 2, 16, if with_intro { 6 } else { 4 })
         );
+        let mut expected = if with_intro {
+            prefix.to_vec()
+        } else {
+            Vec::new()
+        };
+        expected.extend([-32768, 16384, 0, -16384, 8192, 24576, -24576, 0]);
         assert_eq!(
             wav.samples::<i16>()
                 .collect::<hound::Result<Vec<_>>>()
                 .unwrap(),
-            [-32768, 16384, 0, -16384, 8192, 24576, -24576, 0]
+            expected
         );
     }
 }

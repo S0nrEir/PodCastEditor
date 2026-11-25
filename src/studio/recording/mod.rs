@@ -1,11 +1,13 @@
 mod input;
+mod intro;
 #[cfg(target_os = "macos")]
 mod permission;
 #[cfg(test)]
 mod tests;
 
-use super::{ACCENT, BASE, CUT, MUTED, PANEL, PLOT, clock, hint, panel};
-use anyhow::{Result, anyhow};
+use super::{ACCENT, BASE, CUT, MUTED, PANEL, PLOT, audio_file_dialog, clock, hint, panel};
+use crate::audio::Track;
+use anyhow::{Context as _, Result, anyhow};
 use eframe::egui::{self, Context, Event, Key, Modifiers, RichText, text::LayoutJob};
 use input::{Capture, Draft};
 use std::{
@@ -16,14 +18,20 @@ use std::{
 
 type Manuscript = (PathBuf, LayoutJob);
 
+enum Finished {
+    IntroLoaded(Track),
+    Exported(PathBuf),
+}
+
 #[derive(Default)]
 pub(super) struct Recording {
     script: Option<Manuscript>,
     offset: f32,
     reset_scroll: bool,
     draft: Option<Arc<Draft>>,
+    intro: Option<Arc<Track>>,
     capture: Option<Capture>,
-    export: Option<mpsc::Receiver<Result<PathBuf>>>,
+    worker: Option<mpsc::Receiver<Result<Finished>>>,
     status: String,
     error: bool,
     permission: Option<mpsc::Receiver<bool>>,
@@ -33,8 +41,8 @@ impl Recording {
     fn has_audio(&self) -> bool {
         self.draft.as_ref().is_some_and(|d| d.frames() > 0)
     }
-    pub fn exporting(&self) -> bool {
-        self.export.is_some()
+    pub fn working(&self) -> bool {
+        self.worker.is_some()
     }
 
     pub fn load(&mut self, script: Option<Manuscript>) -> bool {
@@ -136,6 +144,7 @@ impl Recording {
     pub fn confirm_leave(&mut self) -> bool {
         self.stop();
         if !self.has_audio() {
+            self.intro = None;
             return true;
         }
         match rfd::MessageDialog::new()
@@ -150,7 +159,12 @@ impl Recording {
                 let Some((path, overwrite)) = self.destination() else {
                     return false;
                 };
-                if let Err(e) = self.draft.as_ref().unwrap().export(&path, overwrite) {
+                if let Err(e) =
+                    self.draft
+                        .as_ref()
+                        .unwrap()
+                        .export(&path, overwrite, self.intro.as_deref())
+                {
                     self.problem(&e);
                     rfd::MessageDialog::new()
                         .set_title("录音导出失败")
@@ -163,7 +177,33 @@ impl Recording {
             _ => return false,
         }
         self.draft = None;
+        self.intro = None;
         true
+    }
+
+    fn work(
+        &mut self,
+        ctx: &Context,
+        status: &str,
+        task: impl FnOnce() -> Result<Finished> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.worker = Some(rx);
+        self.status = status.into();
+        self.error = false;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(task());
+            ctx.request_repaint();
+        });
+    }
+
+    fn load_intro(&mut self, ctx: &Context, path: PathBuf) {
+        self.work(ctx, "正在读取开场音频…", move || {
+            Ok(Finished::IntroLoaded(
+                Track::open(&path).context("读取开场音频失败")?,
+            ))
+        });
     }
 
     fn finish(
@@ -179,15 +219,10 @@ impl Recording {
             return;
         };
         let draft = self.draft.as_ref().unwrap().clone();
-        let (tx, rx) = mpsc::channel();
-        self.export = Some(rx);
-        self.status = "正在导出 WAV…".into();
-        self.error = false;
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let result = draft.export(&path, overwrite).map(|()| path);
-            let _ = tx.send(result);
-            ctx.request_repaint();
+        let intro = self.intro.clone();
+        self.work(ctx, "正在导出 WAV…", move || {
+            draft.export(&path, overwrite, intro.as_deref())?;
+            Ok(Finished::Exported(path))
         });
     }
 
@@ -206,16 +241,22 @@ impl Recording {
                 }
             }
         }
-        if let Some(rx) = &self.export {
+        if let Some(rx) = &self.worker {
             let result = match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("录音导出意外中断")),
+                Err(mpsc::TryRecvError::Disconnected) => Err(anyhow!("录音后台任务意外中断")),
             };
-            self.export = None;
+            self.worker = None;
             match result {
-                Ok(path) => {
+                Ok(Finished::IntroLoaded(track)) => {
+                    self.intro = Some(Arc::new(track));
+                    self.status.clear();
+                    self.error = false;
+                }
+                Ok(Finished::Exported(path)) => {
                     self.draft = None;
+                    self.intro = None;
                     self.status = format!("录音已导出到 {}", path.display());
                     self.error = false;
                 }
@@ -234,7 +275,7 @@ impl Recording {
     }
 
     pub fn show(&mut self, ctx: &Context) {
-        let busy = self.exporting() || self.permission.is_some();
+        let busy = self.working() || self.permission.is_some();
         let mut toggle = record_shortcut(ctx);
         let mut finish = false;
         let step = ctx.input_mut(|i| {
@@ -275,9 +316,11 @@ impl Recording {
                     let elapsed = self
                         .draft
                         .as_ref()
-                        .map(|d| clock(d.frames(), d.rate))
+                        .map(|d| clock(d.total_frames(self.intro.as_deref()), d.rate))
+                        .or_else(|| self.intro.as_ref().map(|t| clock(t.frames, t.rate)))
                         .unwrap_or_else(|| "00:00.000".into());
-                    ui.label(RichText::new(elapsed).monospace().size(19.));
+                    ui.label(RichText::new(elapsed).monospace().size(19.))
+                        .on_hover_text("录音总时长（含开场）");
                     if let Some(capture) = &self.capture {
                         ui.label(RichText::new("录制中").color(CUT));
                         ui.add(egui::ProgressBar::new(capture.level().sqrt()).desired_width(72.))
@@ -285,6 +328,35 @@ impl Recording {
                         hint(ui, &capture.device_name);
                     } else if busy {
                         ui.spinner();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let editable = !live && !busy;
+                    if ui
+                        .add_enabled(editable, egui::Button::new("选择开场…"))
+                        .clicked()
+                        && let Some(path) = audio_file_dialog("选择开场音频").pick_file()
+                    {
+                        self.load_intro(ctx, path);
+                    }
+                    if self.intro.is_some()
+                        && ui
+                            .add_enabled(editable, egui::Button::new("移除开场"))
+                            .clicked()
+                    {
+                        self.intro = None;
+                        self.status.clear();
+                        self.error = false;
+                    }
+                    if let Some(track) = &self.intro {
+                        hint(ui, &clock(track.frames, track.rate));
+                        ui.add(
+                            egui::Label::new(
+                                track.path.file_name().unwrap_or_default().to_string_lossy(),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(track.path.display().to_string());
                     }
                 });
                 if !self.status.is_empty() {
@@ -330,7 +402,7 @@ impl Recording {
                     .offset
                     .y;
             });
-        if !busy {
+        if !busy && !self.working() {
             if finish {
                 self.finish(ctx, Self::destination);
             } else if toggle {

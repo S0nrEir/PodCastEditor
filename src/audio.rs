@@ -199,30 +199,53 @@ impl Track {
             plan.frames > 0,
             "所有音频都被标记为剪辑，请至少保留一段音频"
         );
-        if path.try_exists()? {
-            ensure!(
-                !same_file::is_same_file(&self.path, path)?,
-                "请选择不同于原音频的文件名"
-            );
-        }
-        export_pcm(
-            self.reader(plan, 0)?,
+        self.check_output_path(path)?;
+        export_wav(
             self.rate,
             self.channels,
             plan.frames,
             path,
             overwrite,
+            |wav| write_pcm(wav, self.reader(plan, 0)?, plan.frames),
         )
+    }
+
+    pub(crate) fn check_output_path(&self, path: &Path) -> Result<()> {
+        if path.try_exists()? && self.path.try_exists()? {
+            ensure!(
+                !same_file::is_same_file(&self.path, path)?,
+                "请选择不同于原音频的文件名"
+            );
+        }
+        Ok(())
     }
 }
 
-pub(crate) fn export_pcm(
-    mut reader: impl Read,
+pub(crate) type PcmWav<'a> = hound::WavWriter<BufWriter<&'a mut File>>;
+
+pub(crate) fn write_pcm(wav: &mut PcmWav<'_>, mut reader: impl Read, frames: u64) -> Result<()> {
+    let mut remaining = frames * u64::from(wav.spec().channels);
+    let mut buf = vec![0; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buf.len() as u64 / 2) as usize;
+        reader.read_exact(&mut buf[..2 * n])?;
+        let mut block = wav.get_i16_writer(n as u32);
+        for b in buf[..2 * n].chunks_exact(2) {
+            block.write_sample(i16::from_le_bytes([b[0], b[1]]));
+        }
+        block.flush()?;
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+pub(crate) fn export_wav(
     rate: u32,
     channels: u16,
     frames: u64,
     path: &Path,
     overwrite: bool,
+    write_audio: impl FnOnce(&mut PcmWav<'_>) -> Result<()>,
 ) -> Result<()> {
     ensure!(
         path.extension()
@@ -233,9 +256,8 @@ pub(crate) fn export_pcm(
         overwrite || !path.try_exists()?,
         "输出文件已存在，请换一个文件名或使用 --overwrite"
     );
-    let samples = frames * u64::from(channels);
     ensure!(
-        samples * 2 + 68 <= u64::from(u32::MAX),
+        u128::from(frames) * u128::from(channels) * 2 + 68 <= u128::from(u32::MAX),
         "结果超过标准 WAV 的 4 GiB 上限"
     );
     let parent = path
@@ -250,22 +272,9 @@ pub(crate) fn export_pcm(
         sample_format: hound::SampleFormat::Int,
     };
     {
-        let mut out = BufWriter::new(tmp.as_file_mut());
-        let mut wav = hound::WavWriter::new(&mut out, spec)?;
-        let mut remaining = samples;
-        let mut buf = vec![0; 64 * 1024];
-        while remaining > 0 {
-            let n = remaining.min(buf.len() as u64 / 2) as usize;
-            reader.read_exact(&mut buf[..2 * n])?;
-            let mut block = wav.get_i16_writer(n as u32);
-            for b in buf[..2 * n].chunks_exact(2) {
-                block.write_sample(i16::from_le_bytes([b[0], b[1]]));
-            }
-            block.flush()?;
-            remaining -= n as u64;
-        }
+        let mut wav = hound::WavWriter::new(BufWriter::new(tmp.as_file_mut()), spec)?;
+        write_audio(&mut wav)?;
         wav.finalize()?;
-        out.flush()?;
     }
     tmp.as_file().sync_all()?;
     if overwrite {
