@@ -1,3 +1,4 @@
+mod multitrack;
 mod playback;
 mod recording;
 mod script;
@@ -14,7 +15,7 @@ use std::{
     sync::{Arc, mpsc},
     time::Duration,
 };
-use timeline::{Gesture, Timeline};
+use timeline::{Gesture, Overview, Timeline, zoom_hint, zoom_window};
 
 fn audio_file_dialog(title: &str) -> rfd::FileDialog {
     rfd::FileDialog::new()
@@ -62,6 +63,7 @@ struct View {
     indexed_peaks: Vec<(i16, i16)>,
     index_stride: u64,
     peaks: Vec<(i16, i16)>,
+    overview_peaks: Vec<(i16, i16)>,
 }
 impl View {
     fn new(track: &Track, plan: Plan) -> Result<Self> {
@@ -74,8 +76,10 @@ impl View {
             indexed_peaks,
             index_stride,
             peaks: Vec::new(),
+            overview_peaks: Vec::new(),
         };
         view.set_window(track, full)?;
+        view.overview_peaks = view.peaks.clone();
         Ok(view)
     }
 
@@ -124,6 +128,7 @@ struct Document {
     original: View,
     result: Option<View>,
     show_result: bool,
+    pan_mode: bool,
     marks: Vec<Span>,
     start: String,
     end: String,
@@ -139,6 +144,7 @@ impl Document {
             original,
             result: None,
             show_result: false,
+            pan_mode: false,
             marks: Vec::new(),
             start: "00:00.000".into(),
             end: String::new(),
@@ -188,6 +194,7 @@ enum Action {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Audio,
+    Edit,
     Script,
     Recording,
 }
@@ -196,6 +203,7 @@ pub struct Studio {
     script: script::Script,
     queued_script_events: Vec<egui::Event>,
     mode: Mode,
+    multitrack: multitrack::Multitrack,
     recording: recording::Recording,
     doc: Option<Document>,
     worker: Option<mpsc::Receiver<Result<Finished>>>,
@@ -212,6 +220,7 @@ impl Studio {
             script: script::Script::default(),
             queued_script_events: Vec::new(),
             mode: Mode::Audio,
+            multitrack: multitrack::Multitrack::default(),
             recording: Default::default(),
             doc: None,
             worker: None,
@@ -232,8 +241,14 @@ impl Studio {
     }
 
     fn switch_mode(&mut self, mode: Mode) {
-        if mode == self.mode || self.recording.working() {
+        if mode == self.mode || self.recording.working() || self.multitrack.working() {
             return;
+        }
+        if self.mode == Mode::Edit {
+            self.multitrack.stop_playback();
+        }
+        if mode == Mode::Edit {
+            self.player = None;
         }
         if mode == Mode::Recording {
             if !self.recording.load(self.script.reading_copy()) {
@@ -248,6 +263,7 @@ impl Studio {
 
     fn confirm_close(&mut self) -> bool {
         self.recording.stop();
+        self.multitrack.stop_playback();
         self.script.confirm_leave() && self.recording.confirm_leave()
     }
 
@@ -655,7 +671,7 @@ fn controls(ui: &mut Ui, doc: &mut Document, action: &mut Option<Action>) {
     }
 }
 
-fn editor(ui: &mut Ui, doc: &Document, playing: bool, action: &mut Option<Action>) {
+fn editor(ui: &mut Ui, doc: &mut Document, playing: bool, action: &mut Option<Action>) {
     let rate = doc.track.rate;
     let name = doc
         .track
@@ -671,7 +687,9 @@ fn editor(ui: &mut Ui, doc: &Document, playing: bool, action: &mut Option<Action
     );
     ui.add_space(5.0);
     let view = doc.view();
-    ui.horizontal(|ui| {
+    let view_frames = view.plan.frames;
+    let view_window = view.window.clone();
+    ui.horizontal_wrapped(|ui| {
         if ui.selectable_label(!doc.show_result, "原始音轨").clicked() && doc.show_result {
             *action = Some(Action::Switch(false));
         }
@@ -685,31 +703,94 @@ fn editor(ui: &mut Ui, doc: &Document, playing: bool, action: &mut Option<Action
         {
             *action = Some(Action::Switch(true));
         }
-        hint(ui, "Ctrl + 滚轮缩放");
-        if view.window != (0..view.plan.frames) && ui.small_button("显示全轨").clicked() {
-            *action = Some(Action::Window(0..view.plan.frames));
+        if !doc.show_result {
+            ui.separator();
+            ui.selectable_value(&mut doc.pan_mode, false, "拖选")
+                .on_hover_text("在波形上按住拖选范围");
+            ui.selectable_value(&mut doc.pan_mode, true, "拖动")
+                .on_hover_text("在波形上按住拖拽滑动音轨定位");
+        }
+        ui.separator();
+        hint(ui, zoom_hint(ui.ctx()));
+        let anchor = if (view_window.start..=view_window.end).contains(&doc.cursor)
+            && !view_window.is_empty()
+        {
+            (doc.cursor - view_window.start) as f64 / (view_window.end - view_window.start) as f64
+        } else {
+            0.5
+        };
+        if ui
+            .small_button("＋")
+            .on_hover_text("放大波形")
+            .clicked()
+        {
+            *action = Some(Action::Window(zoom_window(
+                &view_window,
+                view_frames,
+                rate,
+                anchor,
+                1.5,
+            )));
+        }
+        if ui
+            .add_enabled(
+                view_window != (0..view_frames),
+                egui::Button::new("－").small(),
+            )
+            .on_hover_text("缩小波形")
+            .clicked()
+        {
+            *action = Some(Action::Window(zoom_window(
+                &view_window,
+                view_frames,
+                rate,
+                anchor,
+                -1.5,
+            )));
+        }
+        if view_window != (0..view_frames) && ui.small_button("显示全轨").clicked() {
+            *action = Some(Action::Window(0..view_frames));
         }
     });
+    let view = doc.view();
+    let marks: &[Span] = if doc.show_result { &[] } else { &doc.marks };
+    let selection = if doc.show_result {
+        None
+    } else {
+        doc.selection().ok()
+    };
     let wave = Timeline {
         peaks: &view.peaks,
         frames: view.plan.frames,
         window: &view.window,
         rate,
-        marks: if doc.show_result { &[] } else { &doc.marks },
-        selection: if doc.show_result {
-            None
-        } else {
-            doc.selection().ok()
-        },
+        marks,
+        selection: selection.clone(),
         cursor: doc.cursor,
         editable: !doc.show_result,
     };
-    if let Some(gesture) = wave.draw(ui) {
+    if let Some(gesture) =
+        wave.draw_interactive(ui, 162.0, egui::Color32::WHITE, doc.pan_mode || doc.show_result)
+    {
         *action = Some(match gesture {
             Gesture::Seek(f) => Action::Seek(f),
             Gesture::Zoom(range) => Action::Window(range),
             Gesture::Select(r) => Action::Select(r),
         });
+    }
+    ui.add_space(4.0);
+    let overview = Overview {
+        peaks: &view.overview_peaks,
+        frames: view.plan.frames,
+        window: &view.window,
+        rate,
+        marks,
+        selection,
+        cursor: doc.cursor,
+        interactive: true,
+    };
+    if let Some(range) = overview.draw(ui, 32.0, egui::Color32::WHITE) {
+        *action = Some(Action::Window(range));
     }
     ui.horizontal(|ui| {
         if ui
@@ -793,8 +874,9 @@ impl eframe::App for Studio {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.poll();
         self.recording.poll();
+        self.multitrack.poll();
         let busy = self.worker.is_some();
-        let wait_to_close = busy || self.recording.working();
+        let wait_to_close = busy || self.recording.working() || self.multitrack.working();
         if let Some(player) = &self.player
             && let Some(doc) = &mut self.doc
         {
@@ -820,12 +902,16 @@ impl eframe::App for Studio {
         }
         let mut action = None;
         if !self.recording.working()
+            && !self.multitrack.working()
             && let Some(path) =
                 ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()))
         {
             if script::is_script(&path) {
                 self.switch_mode(Mode::Script);
                 self.script.open(ctx, path);
+            } else if self.mode == Mode::Edit {
+                let target = Some(self.multitrack.project.active_track);
+                self.multitrack.import_file(ctx, path, target);
             } else if !busy {
                 self.switch_mode(Mode::Audio);
                 action = Some(Action::Import(path));
@@ -839,12 +925,17 @@ impl eframe::App for Studio {
                     logo(ui);
                     ui.label(RichText::new("声剪").size(23.0).strong());
                     ui.separator();
-                    ui.add_enabled_ui(!self.recording.working(), |ui| {
+                    ui.add_enabled_ui(!self.recording.working() && !self.multitrack.working(), |ui| {
                         ui.selectable_value(&mut requested, Mode::Audio, "音频剪辑");
+                        ui.selectable_value(&mut requested, Mode::Edit, "剪辑模式");
                         ui.selectable_value(&mut requested, Mode::Script, "讲稿编辑");
                         ui.selectable_value(&mut requested, Mode::Recording, "录音模式");
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.mode == Mode::Edit {
+                            self.multitrack.header(ctx, ui);
+                            return;
+                        }
                         if self.mode == Mode::Script {
                             if self.script.header(ui) {
                                 requested = Mode::Recording;
@@ -873,6 +964,10 @@ impl eframe::App for Studio {
                 });
             });
         self.switch_mode(requested);
+        if self.mode == Mode::Edit {
+            self.multitrack.show(ctx);
+            return;
+        }
         if self.mode == Mode::Recording {
             self.recording.show(ctx);
             return;

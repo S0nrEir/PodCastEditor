@@ -55,12 +55,28 @@ pub struct Playback {
 
 impl Playback {
     pub fn play(track: &Track, plan: &Plan, start: u64, end: u64) -> Result<Self> {
+        Self::play_reader(
+            track.reader(plan, start)?,
+            track.rate,
+            track.channels,
+            start,
+            end,
+        )
+    }
+
+    pub fn play_reader(
+        reader: BufReader<SegmentReader>,
+        rate: u32,
+        channels: u16,
+        start: u64,
+        end: u64,
+    ) -> Result<Self> {
         let source = PcmSource {
-            reader: track.reader(plan, start)?,
-            remaining: (end - start) * u64::from(track.channels),
-            rate: track.rate,
-            channels: track.channels,
-            duration: Duration::from_secs_f64((end - start) as f64 / f64::from(track.rate)),
+            reader,
+            remaining: (end - start) * u64::from(channels),
+            rate,
+            channels,
+            duration: Duration::from_secs_f64((end - start) as f64 / f64::from(rate)),
         };
         let (stream, handle) = OutputStream::try_default().context("无法打开默认播放设备")?;
         let sink = Sink::try_new(&handle).context("无法开始试听")?;
@@ -70,7 +86,7 @@ impl Playback {
             _stream: stream,
             start,
             end,
-            rate: track.rate,
+            rate,
         })
     }
     pub fn position(&self) -> u64 {

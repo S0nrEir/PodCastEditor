@@ -123,30 +123,8 @@ impl Track {
     }
 
     /// Read a result timeline directly from the cached original, including after a seek.
-    pub fn reader(&self, plan: &Plan, mut start: u64) -> Result<BufReader<SegmentReader>> {
-        ensure!(start <= plan.frames, "播放位置超出结果音轨");
-        let stride = u64::from(self.channels) * 2;
-        let mut spans = VecDeque::new();
-        for span in &plan.keep {
-            let length = span.end - span.start;
-            if start >= length {
-                start -= length;
-            } else {
-                spans.push_back(
-                    (self.first_frame + span.start + start) * stride
-                        ..(self.first_frame + span.end) * stride,
-                );
-                start = 0;
-            }
-        }
-        Ok(BufReader::with_capacity(
-            64 * 1024,
-            SegmentReader {
-                file: self.pcm.reopen()?,
-                spans,
-                remaining: 0,
-            },
-        ))
+    pub fn reader(&self, plan: &Plan, start: u64) -> Result<BufReader<SegmentReader>> {
+        segment_reader(self.pcm.reopen()?, self.channels, self.first_frame, plan, start)
     }
 
     pub fn waveform(&self, plan: &Plan) -> Result<Vec<(i16, i16)>> {
@@ -163,35 +141,8 @@ impl Track {
             range.start <= range.end && range.end <= plan.frames && bucket_frames > 0,
             "波形范围无效"
         );
-        let mut peaks = Vec::new();
-        let mut peak = (0i16, 0i16);
-        let mut in_bucket = 0;
-        let mut reader = self.reader(plan, range.start)?;
-        let stride = usize::from(self.channels) * 2;
-        let mut buf = vec![0; stride * 4096];
-        let mut remaining = range.end - range.start;
-        while remaining > 0 {
-            let n = remaining.min(4096);
-            let block = &mut buf[..n as usize * stride];
-            reader.read_exact(block)?;
-            for frame in block.chunks_exact(stride) {
-                for sample in frame.chunks_exact(2) {
-                    let s = i16::from_le_bytes([sample[0], sample[1]]);
-                    peak = (peak.0.min(s), peak.1.max(s));
-                }
-                in_bucket += 1;
-                if in_bucket == bucket_frames {
-                    peaks.push(peak);
-                    peak = (0, 0);
-                    in_bucket = 0;
-                }
-            }
-            remaining -= n;
-        }
-        if in_bucket > 0 {
-            peaks.push(peak);
-        }
-        Ok(peaks)
+        let reader = self.reader(plan, range.start)?;
+        waveform_range_from_reader(reader, self.channels, range.end - range.start, bucket_frames)
     }
 
     pub fn export(&self, plan: &Plan, path: &Path, overwrite: bool) -> Result<()> {
@@ -331,6 +282,73 @@ pub struct SegmentReader {
     file: File,
     spans: VecDeque<Span>,
     remaining: u64,
+}
+
+pub(crate) fn segment_reader(
+    file: File,
+    channels: u16,
+    first_frame: u64,
+    plan: &Plan,
+    mut start: u64,
+) -> Result<BufReader<SegmentReader>> {
+    ensure!(start <= plan.frames, "播放位置超出结果音轨");
+    let stride = u64::from(channels) * 2;
+    let mut spans = VecDeque::new();
+    for span in &plan.keep {
+        let length = span.end - span.start;
+        if start >= length {
+            start -= length;
+        } else {
+            spans.push_back(
+                (first_frame + span.start + start) * stride..(first_frame + span.end) * stride,
+            );
+            start = 0;
+        }
+    }
+    Ok(BufReader::with_capacity(
+        64 * 1024,
+        SegmentReader {
+            file,
+            spans,
+            remaining: 0,
+        },
+    ))
+}
+
+pub(crate) fn waveform_range_from_reader(
+    mut reader: impl Read,
+    channels: u16,
+    mut remaining: u64,
+    bucket_frames: u64,
+) -> Result<Vec<(i16, i16)>> {
+    ensure!(bucket_frames > 0, "波形范围无效");
+    let mut peaks = Vec::new();
+    let mut peak = (0i16, 0i16);
+    let mut in_bucket = 0;
+    let stride = usize::from(channels) * 2;
+    let mut buf = vec![0; stride * 4096];
+    while remaining > 0 {
+        let n = remaining.min(4096);
+        let block = &mut buf[..n as usize * stride];
+        reader.read_exact(block)?;
+        for frame in block.chunks_exact(stride) {
+            for sample in frame.chunks_exact(2) {
+                let s = i16::from_le_bytes([sample[0], sample[1]]);
+                peak = (peak.0.min(s), peak.1.max(s));
+            }
+            in_bucket += 1;
+            if in_bucket == bucket_frames {
+                peaks.push(peak);
+                peak = (0, 0);
+                in_bucket = 0;
+            }
+        }
+        remaining -= n;
+    }
+    if in_bucket > 0 {
+        peaks.push(peak);
+    }
+    Ok(peaks)
 }
 
 impl Read for SegmentReader {
