@@ -2602,6 +2602,8 @@ dependencies = [
  "rodio",
  "rubato",
  "same-file",
+ "serde",
+ "serde_json",
  "symphonia",
  "tempfile",
  "ttf-parser",

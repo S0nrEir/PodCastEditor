@@ -1,10 +1,11 @@
-mod multitrack;
+pub(crate) mod multitrack;
 mod playback;
 mod recording;
 mod script;
 mod timeline;
 use crate::{
     audio::{Track, peak_stride, processed},
+    breath::{BreathAnalysis, BreathPreset, analyze_track},
     edit::{Plan, Span, stamp, time_span},
 };
 use anyhow::{Result, anyhow};
@@ -130,6 +131,8 @@ struct Document {
     show_result: bool,
     pan_mode: bool,
     marks: Vec<Span>,
+    breath_preset: BreathPreset,
+    smooth_export: bool,
     start: String,
     end: String,
     cursor: u64,
@@ -146,6 +149,8 @@ impl Document {
             show_result: false,
             pan_mode: false,
             marks: Vec::new(),
+            breath_preset: BreathPreset::Natural,
+            smooth_export: false,
             start: "00:00.000".into(),
             end: String::new(),
             cursor: 0,
@@ -172,6 +177,7 @@ impl Document {
 
 enum Finished {
     Imported(Document),
+    SmartDetected(BreathAnalysis),
     Processed(View),
     Exported(PathBuf),
 }
@@ -179,6 +185,8 @@ enum Action {
     Pick,
     Import(PathBuf),
     Mark,
+    SmartDetect,
+    ClearMarks,
     Remove(usize),
     Recall(usize),
     Process,
@@ -233,6 +241,9 @@ impl Studio {
             if script::is_script(&path) {
                 app.mode = Mode::Script;
                 app.script.open(&cc.egui_ctx, path);
+            } else if crate::mix_script::is_mix_script_path(&path) {
+                app.mode = Mode::Edit;
+                app.multitrack.import_mix_script(&cc.egui_ctx, path);
             } else {
                 app.import(&cc.egui_ctx, path);
             }
@@ -306,6 +317,29 @@ impl Studio {
                 self.doc = Some(doc);
                 self.status = "音频已导入".into();
             }
+            Ok(Finished::SmartDetected(analysis)) => {
+                let stats = &analysis.stats;
+                let count = analysis.cuts.len();
+                if let Some(doc) = &mut self.doc {
+                    doc.marks = analysis.marks();
+                    doc.result = None;
+                    doc.show_result = false;
+                    doc.smooth_export = true;
+                }
+                if count == 0 {
+                    self.status = "未检测到需要剪除的冗余气口".into();
+                } else {
+                    self.status = format!(
+                        "已检测 {} 处气口（普通 {} / 段落 {} / 转场 {}），预计节省 {}（-{:.1}%）",
+                        count,
+                        stats.breath_cuts,
+                        stats.paragraph_cuts,
+                        stats.section_cuts,
+                        clock(stats.removed_frames, stats.rate),
+                        stats.saved_percent(),
+                    );
+                }
+            }
             Ok(Finished::Processed(view)) => {
                 if let Some(doc) = &mut self.doc {
                     doc.result = Some(view);
@@ -353,6 +387,24 @@ impl Studio {
                 doc.marks.sort_by_key(|r| r.start);
                 doc.result = None;
                 self.status = format!("已添加剪辑标记，共 {} 个", doc.marks.len());
+            }
+            Action::SmartDetect => {
+                let track = doc.track.clone();
+                let preset = doc.breath_preset;
+                let cfg = preset.config();
+                self.work(
+                    ctx,
+                    &format!("正在按「{}」智能检测气口…", preset.label()),
+                    move || Ok(Finished::SmartDetected(analyze_track(&track, &cfg)?)),
+                );
+            }
+            Action::ClearMarks => {
+                doc.marks.clear();
+                doc.result = None;
+                doc.show_result = false;
+                doc.cursor = 0;
+                self.player = None;
+                self.status = "已清空全部剪辑标记".into();
             }
             Action::Remove(i) => {
                 if doc.show_result {
@@ -445,8 +497,13 @@ impl Studio {
                 }
                 let track = doc.track.clone();
                 let plan = view.plan.clone();
+                let crossfade_ms = if doc.smooth_export {
+                    doc.breath_preset.config().crossfade_ms
+                } else {
+                    0
+                };
                 self.work(ctx, "正在写入 WAV 文件…", move || {
-                    track.export(&plan, &path, overwrite)?;
+                    track.export_with_crossfade(&plan, &path, overwrite, crossfade_ms)?;
                     Ok(Finished::Exported(path))
                 });
             }
@@ -633,6 +690,35 @@ fn controls(ui: &mut Ui, doc: &mut Document, action: &mut Option<Action>) {
     ui.add_space(12.0);
     ui.separator();
     ui.add_space(7.0);
+    title(ui, "智能剪气口");
+    hint(ui, doc.breath_preset.summary());
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        for preset in BreathPreset::ALL {
+            ui.selectable_value(&mut doc.breath_preset, preset, preset.label())
+                .on_hover_text(preset.summary());
+        }
+    });
+    ui.add_space(4.0);
+    if ui
+        .add(egui::Button::new("智能检测气口").min_size(vec2(width, 30.0)))
+        .on_hover_text("自动识别长停顿与气口，按句间/段落/长段保留自然呼吸节奏")
+        .clicked()
+    {
+        *action = Some(Action::SmartDetect);
+    }
+    if ui
+        .add_enabled(
+            !doc.marks.is_empty(),
+            egui::Button::new("清空全部标记").min_size(vec2(width, 26.0)),
+        )
+        .clicked()
+    {
+        *action = Some(Action::ClearMarks);
+    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(7.0);
     title(ui, "剪辑汇总");
     let keep = Plan::from_marks(doc.track.frames, &doc.marks)
         .expect("validated marks")
@@ -649,7 +735,10 @@ fn controls(ui: &mut Ui, doc: &mut Document, action: &mut Option<Action>) {
             });
         });
     }
-    ui.add_space(6.0);
+    ui.add_space(4.0);
+    ui.checkbox(&mut doc.smooth_export, "导出接缝平滑淡化")
+        .on_hover_text("在每处剪辑接缝做 20~25ms 余弦交叉淡化，避免咔哒声或生硬断层");
+    ui.add_space(4.0);
     if ui
         .add_enabled(
             !doc.marks.is_empty() && doc.result.is_none(),
@@ -823,8 +912,9 @@ fn editor(ui: &mut Ui, doc: &mut Document, playing: bool, action: &mut Option<Ac
     }
     egui::ScrollArea::vertical()
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            for (i, mark) in doc.marks.iter().enumerate() {
+        .show_rows(ui, 36.0, doc.marks.len(), |ui, row_range| {
+            for i in row_range {
+                let mark = &doc.marks[i];
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), 30.0),
                     egui::Layout::right_to_left(egui::Align::Center),
@@ -835,10 +925,12 @@ fn editor(ui: &mut Ui, doc: &mut Document, playing: bool, action: &mut Option<Ac
                         ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
                             let selected = wave.selection.as_ref() == Some(mark);
                             ui.visuals_mut().selection.bg_fill = Color32::from_rgb(47, 82, 109);
+                            let dur_s = (mark.end - mark.start) as f64 / f64::from(rate);
                             let range = format!(
-                                "剪辑    {}  –  {}",
-                                stamp(mark.start, rate),
-                                stamp(mark.end, rate)
+                                "剪辑  {} – {}  ({:.2}s)",
+                                clock(mark.start, rate),
+                                clock(mark.end, rate),
+                                dur_s
                             );
                             let text = RichText::new(range).monospace();
                             let text = if selected {
@@ -909,6 +1001,9 @@ impl eframe::App for Studio {
             if script::is_script(&path) {
                 self.switch_mode(Mode::Script);
                 self.script.open(ctx, path);
+            } else if crate::mix_script::is_mix_script_path(&path) {
+                self.switch_mode(Mode::Edit);
+                self.multitrack.import_mix_script(ctx, path);
             } else if self.mode == Mode::Edit {
                 let target = Some(self.multitrack.project.active_track);
                 self.multitrack.import_file(ctx, path, target);
@@ -993,10 +1088,14 @@ impl eframe::App for Studio {
         if let Some(doc) = &mut self.doc {
             egui::SidePanel::right("controls")
                 .resizable(false)
-                .exact_width(270.0)
-                .frame(panel(PANEL, 18))
+                .exact_width(276.0)
+                .frame(panel(PANEL, 16))
                 .show(ctx, |ui| {
-                    ui.add_enabled_ui(!busy, |ui| controls(ui, doc, &mut action));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(!busy, |ui| controls(ui, doc, &mut action));
+                        });
                 });
             egui::CentralPanel::default()
                 .frame(panel(BASE, 18))

@@ -35,11 +35,19 @@ fn multitrack_audio_dialog(title: &str) -> rfd::FileDialog {
         .add_filter("所有文件", &["*"])
 }
 
+fn mix_script_dialog(title: &str) -> rfd::FileDialog {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("配乐编排 JSON", &["json"])
+        .add_filter("所有文件", &["*"])
+}
+
 enum Finished {
     Imported {
         asset: Arc<AudioAsset>,
         target_track: Option<u64>,
     },
+    MixLoaded(crate::mix_script::CompiledMix),
     Exported(PathBuf),
 }
 
@@ -121,6 +129,21 @@ impl Multitrack {
                 self.error = false;
                 self.status = format!("已导入 {name}（{dur} · 原格式 {rate} Hz / {ch} 声道）");
             }
+            Ok(Finished::MixLoaded(compiled)) => {
+                self.player = None;
+                self.project = compiled.project;
+                self.cursor = 0;
+                self.fit_all();
+                let r = &compiled.report;
+                self.error = false;
+                self.status = format!(
+                    "已加载编排：成片 {}（切开 {} 处、BGM {} 段、独立插乐 {} 段）",
+                    clock(r.final_frames, PROJECT_RATE),
+                    r.splits.len(),
+                    r.bgms.len(),
+                    r.direct_count
+                );
+            }
             Ok(Finished::Exported(path)) => {
                 self.error = false;
                 self.status = format!("多轨混音已导出到 {}", path.display());
@@ -180,6 +203,25 @@ impl Multitrack {
         }
         if let Some(path) = multitrack_audio_dialog("导入音频到多轨剪辑").pick_file() {
             self.import_file(ctx, path, target_track);
+        }
+    }
+
+    pub fn import_mix_script(&mut self, ctx: &Context, path: PathBuf) {
+        if self.working() {
+            return;
+        }
+        self.start_work(ctx, "正在解析配乐编排并展开多轨时间轴…", move || {
+            let compiled = crate::mix_script::compile_file(&path)?;
+            Ok(Finished::MixLoaded(compiled))
+        });
+    }
+
+    fn pick_and_import_mix_script(&mut self, ctx: &Context) {
+        if self.working() {
+            return;
+        }
+        if let Some(path) = mix_script_dialog("导入 AI 配乐编排 (.mix.json)").pick_file() {
+            self.import_mix_script(ctx, path);
         }
     }
 
@@ -360,6 +402,13 @@ impl Multitrack {
             .clicked()
         {
             self.pick_and_import(ctx, Some(self.project.active_track));
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("导入编排…"))
+            .on_hover_text("导入 AI 生成的 .mix.json 编排文件，一键展开多轨时间轴与音量包络")
+            .clicked()
+        {
+            self.pick_and_import_mix_script(ctx);
         }
         ui.separator();
         if ui

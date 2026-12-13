@@ -161,6 +161,44 @@ impl Track {
         )
     }
 
+    /// Export with raised-cosine crossfades across cut splices (0 ms falls back to exact PCM copy).
+    pub fn export_with_crossfade(
+        &self,
+        plan: &Plan,
+        path: &Path,
+        overwrite: bool,
+        crossfade_ms: u32,
+    ) -> Result<()> {
+        if crossfade_ms == 0 {
+            return self.export(plan, path, overwrite);
+        }
+        ensure!(
+            plan.frames > 0,
+            "所有音频都被标记为剪辑，请至少保留一段音频"
+        );
+        self.check_output_path(path)?;
+        let file = self.pcm.reopen()?;
+        export_wav(
+            self.rate,
+            self.channels,
+            plan.frames,
+            path,
+            overwrite,
+            |wav| {
+                write_pcm_crossfade(
+                    wav,
+                    file,
+                    self.rate,
+                    self.channels,
+                    self.first_frame,
+                    self.frames,
+                    plan,
+                    crossfade_ms,
+                )
+            },
+        )
+    }
+
     pub(crate) fn check_output_path(&self, path: &Path) -> Result<()> {
         if path.try_exists()? && self.path.try_exists()? {
             ensure!(
@@ -380,4 +418,199 @@ pub fn processed(total: u64, marks: &[Span]) -> Result<Plan> {
         bail!("这些标记会删除整条音轨，请至少保留一段音频");
     }
     Ok(plan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_pcm_crossfade(
+    wav: &mut PcmWav<'_>,
+    mut file: File,
+    rate: u32,
+    channels: u16,
+    first_frame: u64,
+    total_frames: u64,
+    plan: &Plan,
+    crossfade_ms: u32,
+) -> Result<()> {
+    let ch = usize::from(channels);
+    let stride = u64::from(channels) * 2;
+    let xf_target = (u64::from(rate) * u64::from(crossfade_ms)) / 1000;
+    let fade_in_target = (u64::from(rate) * 15) / 1000;
+    let fade_out_target = (u64::from(rate) * 20) / 1000;
+
+    let mut buf_a = vec![0u8; 4096 * ch * 2];
+    let mut buf_b = vec![0u8; 4096 * ch * 2];
+
+    let read_frames = |file: &mut File, frame_pos: u64, count: usize, dst: &mut [u8]| -> Result<()> {
+        file.seek(SeekFrom::Start((first_frame + frame_pos) * stride))?;
+        file.read_exact(&mut dst[..count * ch * 2])?;
+        Ok(())
+    };
+
+    for (idx, span) in plan.keep.iter().enumerate() {
+        let seg_len = span.end - span.start;
+        let xf_tail = if let Some(next) = plan.keep.get(idx + 1) {
+            let next_len = next.end - next.start;
+            let gap = next.start.saturating_sub(span.end);
+            xf_target.min(seg_len / 2).min(next_len / 2).min(gap)
+        } else {
+            0
+        };
+        let fade_in = if idx == 0 && span.start > 0 {
+            fade_in_target.min(seg_len.saturating_sub(xf_tail))
+        } else {
+            0
+        };
+        let fade_out = if idx + 1 == plan.keep.len() && span.end < total_frames {
+            fade_out_target.min(seg_len.saturating_sub(fade_in))
+        } else {
+            0
+        };
+
+        // 1. Optional fade-in at start of track if leading silence was removed
+        let mut cursor = span.start;
+        if fade_in > 0 {
+            let mut done = 0u64;
+            while done < fade_in {
+                let n = (fade_in - done).min(4096) as usize;
+                read_frames(&mut file, cursor, n, &mut buf_a)?;
+                let mut block = wav.get_i16_writer((n * ch) as u32);
+                for f in 0..n {
+                    let t = (done + f as u64) as f64 / fade_in as f64;
+                    let w = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+                    for c in 0..ch {
+                        let off = (f * ch + c) * 2;
+                        let s = i16::from_le_bytes([buf_a[off], buf_a[off + 1]]);
+                        let v = (f64::from(s) * w).round().clamp(-32768.0, 32767.0) as i16;
+                        block.write_sample(v);
+                    }
+                }
+                block.flush()?;
+                cursor += n as u64;
+                done += n as u64;
+            }
+        }
+
+        // 2. Unmodified body frames
+        let body_end = span.end - xf_tail - fade_out;
+        if cursor < body_end {
+            file.seek(SeekFrom::Start((first_frame + cursor) * stride))?;
+            let mut rem = body_end - cursor;
+            while rem > 0 {
+                let n = rem.min(4096) as usize;
+                file.read_exact(&mut buf_a[..n * ch * 2])?;
+                let mut block = wav.get_i16_writer((n * ch) as u32);
+                for b in buf_a[..n * ch * 2].chunks_exact(2) {
+                    block.write_sample(i16::from_le_bytes([b[0], b[1]]));
+                }
+                block.flush()?;
+                rem -= n as u64;
+            }
+            cursor = body_end;
+        }
+
+        // 3. Optional fade-out at end of track if trailing silence was removed
+        if fade_out > 0 {
+            let mut done = 0u64;
+            while done < fade_out {
+                let n = (fade_out - done).min(4096) as usize;
+                read_frames(&mut file, cursor, n, &mut buf_a)?;
+                let mut block = wav.get_i16_writer((n * ch) as u32);
+                for f in 0..n {
+                    let t = (done + f as u64) as f64 / fade_out as f64;
+                    let w = 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+                    for c in 0..ch {
+                        let off = (f * ch + c) * 2;
+                        let s = i16::from_le_bytes([buf_a[off], buf_a[off + 1]]);
+                        let v = (f64::from(s) * w).round().clamp(-32768.0, 32767.0) as i16;
+                        block.write_sample(v);
+                    }
+                }
+                block.flush()?;
+                cursor += n as u64;
+                done += n as u64;
+            }
+        }
+
+        // 4. Raised-cosine crossfade into the pre-roll of the next kept span
+        if xf_tail > 0 {
+            let next_pre_start = plan.keep[idx + 1].start - xf_tail;
+            let mut done = 0u64;
+            while done < xf_tail {
+                let n = (xf_tail - done).min(4096) as usize;
+                read_frames(&mut file, cursor, n, &mut buf_a)?;
+                read_frames(&mut file, next_pre_start + done, n, &mut buf_b)?;
+                let mut block = wav.get_i16_writer((n * ch) as u32);
+                for f in 0..n {
+                    let t = (done + f as u64) as f64 / xf_tail as f64;
+                    let w_in = 0.5 * (1.0 - (std::f64::consts::PI * t).cos());
+                    let w_out = 1.0 - w_in;
+                    for c in 0..ch {
+                        let off = (f * ch + c) * 2;
+                        let a = i16::from_le_bytes([buf_a[off], buf_a[off + 1]]);
+                        let b = i16::from_le_bytes([buf_b[off], buf_b[off + 1]]);
+                        let v = (f64::from(a) * w_out + f64::from(b) * w_in)
+                            .round()
+                            .clamp(-32768.0, 32767.0) as i16;
+                        block.write_sample(v);
+                    }
+                }
+                block.flush()?;
+                cursor += n as u64;
+                done += n as u64;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossfade_export_preserves_frame_count_and_smooths_splices() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_path = dir.path().join("src.wav");
+        let out_path = dir.path().join("out.wav");
+        let rate = 16000u32;
+        let channels = 2u16;
+        let total_frames = 16000u64; // 1.0s stereo
+
+        // First 0.4s: +10000 / -10000; middle 0.2s cut; last 0.4s: -10000 / +10000
+        let spec = hound::WavSpec {
+            channels,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut w = hound::WavWriter::create(&src_path, spec).unwrap();
+            for f in 0..total_frames {
+                let (l, r) = if f < 6400 {
+                    (10000i16, -10000i16)
+                } else {
+                    (-10000i16, 10000i16)
+                };
+                w.write_sample(l).unwrap();
+                w.write_sample(r).unwrap();
+            }
+            w.finalize().unwrap();
+        }
+
+        let track = Track::open(&src_path).unwrap();
+        let plan = Plan::from_marks(track.frames, &[6400..9600]).unwrap();
+        track.export_with_crossfade(&plan, &out_path, true, 25).unwrap();
+
+        let mut reader = hound::WavReader::open(&out_path).unwrap();
+        let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples.len() as u64, plan.frames * u64::from(channels));
+
+        // Around frame 6400 (splice), adjacent left-channel step must be tiny (smooth ramp, not 20000 jump!)
+        let max_step = (6000..6500usize)
+            .map(|f| (i32::from(samples[(f + 1) * 2]) - i32::from(samples[f * 2])).abs())
+            .max()
+            .unwrap();
+        assert!(max_step < 200, "unexpected splice jump: {max_step}");
+    }
 }

@@ -18,6 +18,8 @@ rubato = { version = "0.16.2", default-features = false }
 symphonia = { version = "0.5.5", features = ["mp3", "aac", "alac", "isomp4", "flac", "vorbis", "wav", "pcm", "aiff"] }
 tempfile = "3"
 same-file = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 pulldown-cmark = { version = "0.13", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
